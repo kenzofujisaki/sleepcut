@@ -42,9 +42,7 @@ from ..planner_backends import (
 )
 from .local import LocalModels
 
-GEMINI_MODELS_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
-)
+CLAUDE_MODELS_URL = "https://api.anthropic.com/v1/models?limit=1000"
 LIST_TIMEOUT_SECONDS = 12
 KEYCHAIN_SERVICE = "VoiceCut"
 SECURITY_TOOL = "/usr/bin/security"
@@ -53,23 +51,18 @@ SECURITY_ITEM_NOT_FOUND = 44
 MODEL_CACHE_SECONDS = 600
 MAX_KEY_LENGTH = 512
 KEY_PAGES = {
-    "gemini": "https://aistudio.google.com/apikey",
+    "claude": "https://platform.claude.com/settings/keys",
     "openai": "https://platform.openai.com/api-keys",
     "deepseek": "https://platform.deepseek.com/api_keys",
     "openrouter": "https://openrouter.ai/settings/keys",
 }
 PLANNER_LABELS = {
-    "gemini": "Gemini",
+    "claude": "Claude",
     "openai": "OpenAI",
     "deepseek": "DeepSeek",
     "openrouter": "OpenRouter",
     "ollama": "Local (Ollama)",
 }
-# Gemini models that generate text but are not general planners.
-GEMINI_EXCLUDED = re.compile(
-    r"tts|image|banana|lyria|transcribe|robotics|computer-use|antigravity|"
-    r"deep-research|customtools|embedding|imagen|veo|aqa|native-audio|live|gemma",
-)
 # OpenRouter variants that are not ordinary chat endpoints ("-:batch") or
 # share a small free quota (":free"); either can still be typed in.
 OPENROUTER_EXCLUDED = re.compile(r":(batch|free)$")
@@ -392,26 +385,20 @@ def _tier(model_id: str) -> int:
     return 3 if "mini" in model_id else 4
 
 
-def _gemini_models(key: str) -> list[dict[str, Any]]:
-    payload = _get_json(GEMINI_MODELS_URL, {"x-goog-api-key": key})
-    models = []
-    for model in payload.get("models") or []:
-        model_id = str(model.get("name", "")).removeprefix("models/")
-        if (
-            "generateContent" not in (model.get("supportedGenerationMethods") or [])
-            or GEMINI_EXCLUDED.search(model_id)
-            or int(model.get("inputTokenLimit") or 0) < 131_072
-        ):
-            continue
-        models.append(
-            {
-                "id": model_id,
-                "label": model.get("displayName") or model_id,
-                "detail": f"{int(model.get('outputTokenLimit') or 0) // 1024}K output tokens",
-                "alias": model_id.endswith("-latest"),
-            }
-        )
-    return models
+def _claude_models(key: str) -> list[dict[str, Any]]:
+    payload = _get_json(
+        CLAUDE_MODELS_URL, {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    )
+    return [
+        {
+            "id": str(model.get("id")),
+            "label": model.get("display_name") or str(model.get("id")),
+            "detail": "",
+            "alias": False,
+        }
+        for model in payload.get("data") or []
+        if model.get("id")
+    ]
 
 
 def _openrouter_models(key: str, env_file: Path) -> list[dict[str, Any]]:
@@ -550,8 +537,8 @@ class ModelCatalog:
         ):
             return cached[1]
         try:
-            if backend == "gemini":
-                listed = _gemini_models(key)
+            if backend == "claude":
+                listed = _claude_models(key)
             elif backend == "openrouter":
                 listed = _openrouter_models(key, self.env_file)
             else:

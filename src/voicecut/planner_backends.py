@@ -4,8 +4,11 @@
 The take planner talks to every provider through this small transport
 layer.  Validation, grounding and the retry policy remain in the planner; a
 backend has only one responsibility: return the model's raw textual JSON
-response.  Cloud planners are Gemini, OpenAI and DeepSeek; planners on this
-computer run through Ollama (:mod:`voicecut.ollama`) on every system.
+response.  Cloud planners are Claude (the sleepcut default), OpenAI, DeepSeek
+and OpenRouter; planners on this computer run through Ollama
+(:mod:`voicecut.ollama`) on every system.
+
+sleepcut removed the Gemini backend: it must never send narration to Google.
 """
 
 from __future__ import annotations
@@ -24,11 +27,10 @@ from urllib.parse import urlsplit, urlunsplit
 
 from . import decision_models, local_models, ollama
 
-# Gemini 3.8 Flash listening to the audio made nearly the same edit as Gemini
-# 3.1 Pro listening to it (removed-word F1 0.98, no repeats left) on a
-# 64-minute narration, for about a fifth of the price: Pro reasons more than
-# twice as long per window at three times the token price.
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+# Verified on platform.claude.com (models overview) on 2026-11-30.  Claude
+# takes no audio input, so this planner reads the transcript (and the script,
+# when one is given) only.
+DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5"
 DEFAULT_OPENAI_MODEL = "gpt-5-mini"
 DEFAULT_DEEPSEEK_MODEL = "deepseek-v4-flash"
 # Gemma 4 31B planned best among the open models of a comparison on a
@@ -42,7 +44,7 @@ DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
-PLANNER_BACKENDS = ("gemini", "openai", "deepseek", "openrouter", "ollama")
+PLANNER_BACKENDS = ("claude", "openai", "deepseek", "openrouter", "ollama")
 # Providers reached through the OpenAI client.
 OPENAI_COMPATIBLE_BACKENDS = frozenset({"openai", "deepseek", "openrouter"})
 DEFAULT_BASE_URL_BY_BACKEND = {
@@ -54,13 +56,13 @@ DEFAULT_BASE_URL_BY_BACKEND = {
 # now mean Ollama.
 LEGACY_LOCAL_BACKENDS = frozenset({"local", "qwen", "gemma"})
 API_KEY_ENV_BY_BACKEND = {
-    "gemini": "GEMINI_API_KEY",
+    "claude": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
 }
 DEFAULT_MODEL_BY_BACKEND = {
-    "gemini": DEFAULT_GEMINI_MODEL,
+    "claude": DEFAULT_CLAUDE_MODEL,
     "openai": DEFAULT_OPENAI_MODEL,
     "deepseek": DEFAULT_DEEPSEEK_MODEL,
     "openrouter": DEFAULT_OPENROUTER_MODEL,
@@ -72,16 +74,12 @@ THINK_CHOICES = ("auto", "on", "off", *local_models.THINK_LEVELS)
 def model_hears_audio(backend: str, model: str | None) -> bool:
     """Whether a planner model accepts each window's audio.
 
-    Gemini models do.  The Gemini API also serves Google's open Gemma models,
-    which take text only ("Audio input modality is not enabled for this
-    model").  The editor's toolbar mirrors this rule (``hearsAudio`` in
-    ``frontend/src/components/VoiceCutControls.tsx``).
+    Upstream VoiceCut's Gemini backend did; sleepcut removed it, and no
+    remaining backend (Claude included) takes audio input.
     """
 
-    if backend != "gemini":
-        return False
-    name = (model or DEFAULT_MODEL_BY_BACKEND[backend]).rsplit("/", 1)[-1]
-    return not name.lower().startswith("gemma")
+    del backend, model
+    return False
 
 
 # A prompt's length in tokens, estimated from its characters on the safe
@@ -267,13 +265,12 @@ def preflight_planner_backend(
             env_file=env_file,
             api_key_env=api_key_env,
         )
-        if provider == "gemini":
+        if provider == "claude":
             try:
-                from google import genai  # noqa: F401
-                from google.genai import types  # noqa: F401
+                import anthropic  # noqa: F401
             except ImportError as error:
                 raise RuntimeError(
-                    "Gemini planner support is unavailable; reinstall with "
+                    "Claude planner support is unavailable; reinstall with "
                     "`pip install -e '.[cloud]'`"
                 ) from error
         else:
@@ -373,66 +370,58 @@ def _response_text(response: Any, *, provider: str) -> str:
     raise RuntimeError(f"{provider} returned no textual JSON response")
 
 
-class GeminiPlannerBackend:
-    """Google Gen AI structured-output transport."""
+def strict_object_schema(schema: Any) -> Any:
+    """A copy of ``schema`` with ``additionalProperties: false`` on every object.
 
-    backend_name = "gemini"
+    Claude's structured outputs require it; VoiceCut's schemas leave it out.
+    """
+
+    if isinstance(schema, list):
+        return [strict_object_schema(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    copy = {key: strict_object_schema(value) for key, value in schema.items()}
+    if copy.get("type") == "object":
+        copy["additionalProperties"] = False
+    return copy
+
+
+class ClaudePlannerBackend:
+    """Anthropic Messages API transport with JSON structured outputs.
+
+    The system instruction (which carries the episode script when sleepcut
+    passes one) is marked for prompt caching: it is identical in every window
+    request, so later windows read it from the cache.
+    """
+
+    backend_name = "claude"
+    supports_audio = False
 
     def __init__(
         self,
         *,
-        model: str = DEFAULT_GEMINI_MODEL,
+        model: str = DEFAULT_CLAUDE_MODEL,
         api_key: str,
         max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
         system_instruction: str = NARRATION_SYSTEM_INSTRUCTION,
-        temperature: float | None = 0.0,
         client: Any | None = None,
-        types_module: Any | None = None,
     ) -> None:
         if not api_key.strip():
-            raise ValueError("Gemini API key is empty")
+            raise ValueError("Anthropic API key is empty")
         if max_output_tokens <= 0:
             raise ValueError("max_output_tokens must be positive")
-        if client is None or types_module is None:
+        if client is None:
             try:
-                from google import genai
-                from google.genai import types
+                import anthropic
             except ImportError as error:
                 raise RuntimeError(
-                    "Gemini requires `pip install -e '.[cloud]'`"
+                    "Claude requires `pip install -e '.[cloud]'`"
                 ) from error
-            client = genai.Client(api_key=api_key)
-            types_module = types
+            client = anthropic.Anthropic(api_key=api_key, max_retries=0)
         self.model = model
-        self.supports_audio = model_hears_audio("gemini", model)
         self.max_output_tokens = max_output_tokens
         self.system_instruction = system_instruction
-        self.temperature = temperature
-        self._types = types_module
         self._client = client
-
-    @classmethod
-    def from_env(
-        cls,
-        *,
-        env_file: Path,
-        model: str = DEFAULT_GEMINI_MODEL,
-        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
-        system_instruction: str = NARRATION_SYSTEM_INSTRUCTION,
-        api_key_env: str | None = None,
-        temperature: float | None = 0.0,
-    ) -> "GeminiPlannerBackend":
-        return cls(
-            model=model,
-            api_key=_require_api_key(
-                provider="gemini",
-                env_file=env_file,
-                api_key_env=api_key_env,
-            ),
-            max_output_tokens=max_output_tokens,
-            system_instruction=system_instruction,
-            temperature=temperature,
-        )
 
     def generate(
         self,
@@ -440,51 +429,40 @@ class GeminiPlannerBackend:
         *,
         response_schema: dict[str, Any],
         request_id: str,
-        media: Sequence[MediaPart] = (),
     ) -> str:
         del request_id
-        config_values: dict[str, Any] = {
-            "system_instruction": self.system_instruction,
-            "max_output_tokens": self.max_output_tokens,
-        }
-        # Gemini 3 models are tuned for their default temperature; zero can
-        # make long reasoning loop.  ``None`` keeps the provider default.
-        if self.temperature is not None:
-            config_values["temperature"] = self.temperature
-        config_fields = getattr(
-            self._types.GenerateContentConfig,
-            "model_fields",
-            {},
-        )
-        if "response_format" in config_fields:
-            config_values["response_format"] = {
-                "text": {
-                    "mime_type": "application/json",
-                    "schema": response_schema,
-                }
-            }
-        else:
-            config_values["response_mime_type"] = "application/json"
-            config_values["response_json_schema"] = response_schema
-        contents: Any = prompt
-        if media:
-            contents = [
-                prompt,
-                *(
-                    self._types.Part.from_bytes(
-                        data=part.data, mime_type=part.mime_type
-                    )
-                    for part in media
-                ),
-            ]
-        response = self._client.models.generate_content(
+        # Streaming keeps a long answer from hitting the SDK's non-streaming
+        # timeout; the planner owns retries, so the SDK makes none.
+        with self._client.messages.stream(
             model=self.model,
-            contents=contents,
-            config=self._types.GenerateContentConfig(**config_values),
+            max_tokens=self.max_output_tokens,
+            system=[
+                {
+                    "type": "text",
+                    "text": self.system_instruction,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+            messages=[{"role": "user", "content": prompt}],
+            output_config={
+                "format": {
+                    "type": "json_schema",
+                    "schema": strict_object_schema(response_schema),
+                }
+            },
+        ) as stream:
+            response = stream.get_final_message()
+        if response.stop_reason == "refusal":
+            raise PermanentPlannerError("Claude declined the planning request")
+        if response.stop_reason == "max_tokens":
+            raise RuntimeError(
+                "Claude's answer reached --max-output-tokens before it finished"
+            )
+        raw = "".join(
+            block.text for block in response.content if getattr(block, "type", "") == "text"
         )
-        raw = response.text
-        if not isinstance(raw, str) or not raw.strip():
-            raise RuntimeError("Gemini returned no textual JSON response")
+        if not raw.strip():
+            raise RuntimeError("Claude returned no textual JSON response")
         return raw
 
     def close(self) -> None:
@@ -792,7 +770,6 @@ def create_planner_backend(
     base_url: str | None = None,
     api_key_env: str | None = None,
     think: bool | str | None = None,
-    gemini_temperature: float | None = 0.0,
 ) -> PlannerBackend:
     """Create one planner transport from provider-neutral configuration."""
 
@@ -802,14 +779,16 @@ def create_planner_backend(
         env_file=env_file,
         base_url=base_url,
     )
-    if provider == "gemini":
-        return GeminiPlannerBackend.from_env(
-            env_file=env_file,
+    if provider == "claude":
+        return ClaudePlannerBackend(
             model=selected_model,
+            api_key=_require_api_key(
+                provider=provider,
+                env_file=env_file,
+                api_key_env=api_key_env,
+            ),
             max_output_tokens=max_output_tokens,
             system_instruction=system_instruction,
-            api_key_env=api_key_env,
-            temperature=gemini_temperature,
         )
     if provider in OPENAI_COMPATIBLE_BACKENDS:
         return OpenAICompatiblePlannerBackend(
@@ -838,7 +817,7 @@ def create_planner_backend(
 def add_planner_backend_arguments(
     parser: argparse.ArgumentParser,
     *,
-    default_backend: str = "gemini",
+    default_backend: str = "claude",
 ) -> None:
     """Add the same model-selection surface to a VoiceCut subcommand."""
 

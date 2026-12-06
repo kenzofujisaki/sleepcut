@@ -332,7 +332,7 @@ def test_the_pipeline_plans_a_decision_model_with_the_decision_planner(
                     "alignment_backend": "mfa",
                     "mfa_version": "3.4.1",
                     "mfa_model": "english_us_arpa",
-                    "pause_policy": "semantic",
+                    "pause_policy": "original",
                     "breath_cleanup_mode": "replace",
                     "breath_threshold": 0.5,
                     "source_audio_sha256": audio_sha,

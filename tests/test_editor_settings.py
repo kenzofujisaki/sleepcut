@@ -15,47 +15,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 from voicecut.editor import server, settings
-from voicecut.planner_backends import DEFAULT_GEMINI_MODEL
+from voicecut.planner_backends import DEFAULT_CLAUDE_MODEL
 
 from .editor_support import needs_ffmpeg, source_audio, write_wav
 
-GEMINI_PAYLOAD = {
-    "models": [
-        {
-            "name": f"models/{name}",
-            "displayName": label,
-            "supportedGenerationMethods": methods,
-            "inputTokenLimit": limit,
-            "outputTokenLimit": 65536,
-        }
-        for name, label, methods, limit in [
-            ("gemini-2.5-pro", "Gemini 2.5 Pro", ["generateContent"], 1048576),
-            (
-                "gemini-3.1-pro-preview",
-                "Gemini 3.1 Pro Preview",
-                ["generateContent"],
-                1048576,
-            ),
-            ("gemini-3.5-flash", "Gemini 3.5 Flash", ["generateContent"], 1048576),
-            ("gemini-3.8-flash", "Gemini 3.8 Flash", ["generateContent"], 1048576),
-            (
-                "gemini-3.5-flash-lite",
-                "Gemini 3.5 Flash Lite",
-                ["generateContent"],
-                1048576,
-            ),
-            (
-                "gemini-flash-latest",
-                "Gemini Flash Latest",
-                ["generateContent"],
-                1048576,
-            ),
-            ("gemini-3.8-flash-tts", "TTS", ["generateContent"], 8192),
-            ("gemini-3-pro-image", "Nano Banana Pro", ["generateContent"], 131072),
-            ("lyria-3.5", "Lyria", ["generateContent"], 1048576),
-            ("gemini-embedding-2", "Embedding", ["embedContent"], 2048),
-            ("gemma-4-31b-it", "Gemma 4", ["generateContent"], 262144),
-        ]
+CLAUDE_PAYLOAD = {
+    "data": [
+        {"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5"},
+        {"id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5"},
+        {"id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5"},
     ]
 }
 
@@ -63,7 +31,7 @@ GEMINI_PAYLOAD = {
 @pytest.fixture(autouse=True)
 def no_real_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in (
-        "GEMINI_API_KEY",
+        "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
         "DEEPSEEK_API_KEY",
         "OPENAI_BASE_URL",
@@ -74,19 +42,19 @@ def no_real_keys(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_saving_a_key_keeps_the_rest_of_the_file(tmp_path: Path) -> None:
     env = tmp_path / ".env"
     env.write_text(
-        "# planner keys\nexport GEMINI_API_KEY=old\nOTHER=1 # note\n", encoding="utf-8"
+        "# planner keys\nexport ANTHROPIC_API_KEY=old\nOTHER=1 # note\n", encoding="utf-8"
     )
     os.chmod(env, 0o600)
-    settings.save_key(env, "GEMINI_API_KEY", "AIzaNEW123456")
+    settings.save_key(env, "ANTHROPIC_API_KEY", "sk-ant-NEW123456")
     settings.save_key(env, "OPENAI_API_KEY", "sk-abc/def+ghi")
     assert env.read_text(encoding="utf-8") == (
-        "# planner keys\nGEMINI_API_KEY=AIzaNEW123456\nOTHER=1 # note\nOPENAI_API_KEY=sk-abc/def+ghi\n"
+        "# planner keys\nANTHROPIC_API_KEY=sk-ant-NEW123456\nOTHER=1 # note\nOPENAI_API_KEY=sk-abc/def+ghi\n"
     )
     if os.name != "nt":  # Windows has no POSIX permission bits
         assert stat.S_IMODE(env.stat().st_mode) == 0o600
     assert settings.read_env_file(env)["OTHER"] == "1"
-    settings.save_key(env, "GEMINI_API_KEY", None)
-    assert "GEMINI_API_KEY" not in env.read_text(encoding="utf-8")
+    settings.save_key(env, "ANTHROPIC_API_KEY", None)
+    assert "ANTHROPIC_API_KEY" not in env.read_text(encoding="utf-8")
     with pytest.raises(settings.SettingsError):
         settings.save_key(env, "OPENAI_API_KEY", "two words")
 
@@ -103,9 +71,9 @@ def test_the_environment_wins_over_the_file_like_in_the_pipeline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = tmp_path / ".env"
-    env.write_text("GEMINI_API_KEY=from-file-1234\n", encoding="utf-8")
-    monkeypatch.setenv("GEMINI_API_KEY", "from-shell-9876")
-    assert settings.key_value(env, "GEMINI_API_KEY") == (
+    env.write_text("ANTHROPIC_API_KEY=from-file-1234\n", encoding="utf-8")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "from-shell-9876")
+    assert settings.key_value(env, "ANTHROPIC_API_KEY") == (
         "from-shell-9876",
         "environment",
     )
@@ -126,33 +94,26 @@ def _fake_get(monkeypatch: pytest.MonkeyPatch, answer: Any) -> list[tuple[str, d
     return calls
 
 
-def test_gemini_models_are_planner_models_newest_first(
+def test_claude_models_put_the_default_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = tmp_path / ".env"
-    env.write_text("GEMINI_API_KEY=AIza-test-key\n", encoding="utf-8")
-    calls = _fake_get(monkeypatch, GEMINI_PAYLOAD)
+    env.write_text("ANTHROPIC_API_KEY=sk-ant-test-key\n", encoding="utf-8")
+    calls = _fake_get(monkeypatch, CLAUDE_PAYLOAD)
     catalog = settings.ModelCatalog(env)
-    listed = catalog.models("gemini")
+    listed = catalog.models("claude")
     ids = [model["id"] for model in listed["models"]]
-    # Gemma models are left out: the Gemini API meters them at 16,000 input
-    # tokens a minute.
-    assert ids == [
-        DEFAULT_GEMINI_MODEL,
-        "gemini-3.5-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-pro-preview",
-        "gemini-2.5-pro",
-        "gemini-flash-latest",
-    ]
+    assert ids[0] == DEFAULT_CLAUDE_MODEL
+    assert set(ids) == {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"}
     assert listed["models"][0]["default"] is True and listed["error"] is None
     # The key goes in a header, never in the URL.
     assert (
-        "AIza" not in calls[0][0] and calls[0][1]["x-goog-api-key"] == "AIza-test-key"
+        "sk-ant" not in calls[0][0]
+        and calls[0][1]["x-api-key"] == "sk-ant-test-key"
     )
-    catalog.models("gemini")
+    catalog.models("claude")
     assert len(calls) == 1  # cached
-    catalog.models("gemini", refresh=True)
+    catalog.models("claude", refresh=True)
     assert len(calls) == 2
 
 
@@ -263,11 +224,11 @@ def test_listing_failures_explain_themselves(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: Exception, kind: str
 ) -> None:
     env = tmp_path / ".env"
-    env.write_text("GEMINI_API_KEY=AIza-test-key\n", encoding="utf-8")
+    env.write_text("ANTHROPIC_API_KEY=sk-ant--test-key\n", encoding="utf-8")
     _fake_get(monkeypatch, answer)
-    listed = settings.ModelCatalog(env).models("gemini")
+    listed = settings.ModelCatalog(env).models("claude")
     assert listed["error"]["kind"] == kind and listed["models"] == []
-    assert listed["default"] == DEFAULT_GEMINI_MODEL
+    assert listed["default"] == DEFAULT_CLAUDE_MODEL
 
 
 def test_missing_key_and_local_models(
@@ -294,7 +255,7 @@ def test_missing_key_and_local_models(
     assert listed["models"][0]["default"] is True
     assert not any(model["downloaded"] for model in listed["models"])
     entry = next(p for p in settings.planners(tmp_path / "missing.env", local))
-    assert entry["id"] == "gemini"
+    assert entry["id"] == "claude"
     ollama_entry = next(
         p
         for p in settings.planners(tmp_path / "missing.env", local)
@@ -308,7 +269,7 @@ def test_settings_api_never_returns_keys_and_reaches_the_pipeline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = tmp_path / ".env"
-    env.write_text("# mine\nGEMINI_API_KEY=AIzaSECRET-abcd\n", encoding="utf-8")
+    env.write_text("# mine\nANTHROPIC_API_KEY=sk-ant-SECRET-abcd\n", encoding="utf-8")
     spawned: list[Path] = []
 
     class Done:
@@ -327,22 +288,22 @@ def test_settings_api_never_returns_keys_and_reaches_the_pipeline(
         return Done()
 
     monkeypatch.setattr(server, "spawn_worker", spawn)
-    _fake_get(monkeypatch, GEMINI_PAYLOAD)
+    _fake_get(monkeypatch, CLAUDE_PAYLOAD)
     client = TestClient(
         server.create_app(projects_dir=tmp_path / "projects", env_file=env)
     )
 
     state = client.get("/api/settings")
     assert "SECRET" not in state.text
-    gemini = next(item for item in state.json()["planners"] if item["id"] == "gemini")
-    assert gemini["key"] == {"set": True, "masked": "••••abcd", "source": "env_file"}
-    assert gemini["listens_to_audio"] is True
+    claude = next(item for item in state.json()["planners"] if item["id"] == "claude")
+    assert claude["key"] == {"set": True, "masked": "••••abcd", "source": "env_file"}
+    assert claude["listens_to_audio"] is False
     assert not next(
         item for item in state.json()["planners"] if item["id"] == "openai"
     )["listens_to_audio"]
     assert (
-        client.get("/api/planners/gemini/models").json()["models"][0]["id"]
-        == DEFAULT_GEMINI_MODEL
+        client.get("/api/planners/claude/models").json()["models"][0]["id"]
+        == DEFAULT_CLAUDE_MODEL
     )
 
     # A rejected key is not saved; an accepted one replaces only its line.
@@ -357,7 +318,7 @@ def test_settings_api_never_returns_keys_and_reaches_the_pipeline(
     assert saved.status_code == 200 and "sk-good" not in saved.text
     assert (
         env.read_text(encoding="utf-8")
-        == "# mine\nGEMINI_API_KEY=AIzaSECRET-abcd\nOPENAI_API_KEY=sk-good-123456\n"
+        == "# mine\nANTHROPIC_API_KEY=sk-ant-SECRET-abcd\nOPENAI_API_KEY=sk-good-123456\n"
     )
 
     # Project settings are remembered and become the defaults of new projects.
@@ -366,8 +327,8 @@ def test_settings_api_never_returns_keys_and_reaches_the_pipeline(
         json={"path": str(write_wav(tmp_path / "a.wav", source_audio()))},
     ).json()
     chosen = {
-        "planner_backend": "gemini",
-        "planner_model": "gemini-3.5-flash",
+        "planner_backend": "claude",
+        "planner_model": "claude-haiku-5-5",
         "language": "ru",
         "breath_cleanup": None,
     }
@@ -375,14 +336,14 @@ def test_settings_api_never_returns_keys_and_reaches_the_pipeline(
         client.put(f"/api/projects/{first['id']}/settings", json=chosen).json()[
             "planner_model"
         ]
-        == "gemini-3.5-flash"
+        == "claude-haiku-5-5"
     )
     second = client.post(
         "/api/projects/import",
         json={"path": str(write_wav(tmp_path / "b.wav", source_audio()[::-1].copy()))},
     ).json()
     assert (
-        second["settings"]["planner_model"] == "gemini-3.5-flash"
+        second["settings"]["planner_model"] == "claude-haiku-5-5"
         and second["settings"]["language"] == "ru"
     )
     assert (
@@ -395,7 +356,7 @@ def test_settings_api_never_returns_keys_and_reaches_the_pipeline(
     # The chosen model reaches the pipeline's command line.
     client.post(f"/api/projects/{first['id']}/voicecut", json={})
     argv = json.loads(spawned[-1].read_text(encoding="utf-8"))["argv"]
-    assert argv[argv.index("--planner-model") + 1] == "gemini-3.5-flash"
+    assert argv[argv.index("--planner-model") + 1] == "claude-haiku-5-5"
     assert argv[argv.index("--language") + 1] == "ru"
 
     # Without a key the run is refused up front.

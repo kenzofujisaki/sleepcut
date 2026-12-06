@@ -350,10 +350,10 @@ def test_cloud_preflight_reports_missing_key_before_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    with pytest.raises(RuntimeError, match="GEMINI_API_KEY is missing"):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY is missing"):
         preflight_planner_backend(
-            provider="gemini",
+            provider="claude",
             env_file=tmp_path / "missing.env",
             base_url=None,
             api_key_env=None,
@@ -419,3 +419,99 @@ def test_take_planner_cli_exposes_provider_neutral_options(tmp_path: Path) -> No
     assert args.planner_base_url == "https://example.test/v1"
     assert args.planner_api_key_env == "CUSTOM_KEY"
     assert args.planner_think == "off"
+
+
+# ---------------------------------------------------------------------------
+# sleepcut: the Claude planner backend (no network; a fake client).
+
+from types import SimpleNamespace  # noqa: E402
+
+from voicecut.planner_backends import (  # noqa: E402
+    DEFAULT_CLAUDE_MODEL,
+    ClaudePlannerBackend,
+    strict_object_schema,
+)
+
+
+class _FakeStream:
+    def __init__(self, message):
+        self._message = message
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def get_final_message(self):
+        return self._message
+
+
+class _FakeClaude:
+    def __init__(self, message):
+        self.calls = []
+        self.messages = SimpleNamespace(stream=self._stream)
+        self._message = message
+
+    def _stream(self, **kwargs):
+        self.calls.append(kwargs)
+        return _FakeStream(self._message)
+
+
+def _message(text="{}", stop_reason="end_turn"):
+    return SimpleNamespace(
+        stop_reason=stop_reason,
+        content=[SimpleNamespace(type="text", text=text)],
+    )
+
+
+def test_strict_schema_closes_every_object() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {"type": "object", "properties": {"a": {"type": "string"}}},
+            },
+            "resume": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+        },
+    }
+    strict = strict_object_schema(schema)
+    assert strict["additionalProperties"] is False
+    assert strict["properties"]["items"]["items"]["additionalProperties"] is False
+    assert "additionalProperties" not in schema  # the input is not mutated
+
+
+def test_claude_backend_sends_cached_system_and_json_schema() -> None:
+    client = _FakeClaude(_message('{"keep": []}'))
+    backend = ClaudePlannerBackend(
+        api_key="sk-ant-test", system_instruction="SCRIPT", client=client
+    )
+    raw = backend.generate(
+        "window", response_schema={"type": "object"}, request_id="w1"
+    )
+    assert raw == '{"keep": []}'
+    call = client.calls[0]
+    assert call["model"] == DEFAULT_CLAUDE_MODEL == "claude-sonnet-5-5"
+    assert call["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert call["output_config"]["format"]["type"] == "json_schema"
+    assert call["output_config"]["format"]["schema"]["additionalProperties"] is False
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "error"),
+    [("refusal", "declined"), ("max_tokens", "max-output-tokens")],
+)
+def test_claude_backend_reports_incomplete_answers(stop_reason, error) -> None:
+    backend = ClaudePlannerBackend(
+        api_key="sk-ant-test", client=_FakeClaude(_message("{", stop_reason))
+    )
+    with pytest.raises(Exception, match=error):
+        backend.generate("w", response_schema={"type": "object"}, request_id="w")
+
+
+def test_claude_is_the_default_and_gemini_is_gone() -> None:
+    from voicecut.planner_backends import PLANNER_BACKENDS
+
+    assert PLANNER_BACKENDS[0] == "claude"
+    assert "gemini" not in PLANNER_BACKENDS

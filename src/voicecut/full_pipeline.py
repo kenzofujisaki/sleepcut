@@ -99,7 +99,8 @@ DEFAULT_MFA_MICROMAMBA = Path("micromamba")
 DEFAULT_MFA_NUM_JOBS = max(1, min(os.cpu_count() or 1, 4))
 PIPELINE_SCHEMA_VERSION = 10
 CTC_LANGUAGE_SKIP_STATUS = "skipped_unsupported_language"
-AUDIO_LISTENING_BACKENDS = frozenset({"gemini"})
+# sleepcut removed Gemini, the only backend that listened to audio.
+AUDIO_LISTENING_BACKENDS: frozenset[str] = frozenset()
 # The configuration keys the source stages (media, analysis, transcription,
 # hidden-retry and gap recovery) depend on, and those the take selection
 # depends on; the render and publication depend on all of them.
@@ -364,8 +365,10 @@ def _plan_is_current(
     backend: str,
     model: str,
     listens_to_audio: bool,
+    script_path: Path | None = None,
 ) -> bool:
     value = _read_object(path)
+    script_sha256 = sha256_file(script_path) if script_path is not None else None
     return (
         value is not None
         and value.get("status") == "complete"
@@ -375,6 +378,7 @@ def _plan_is_current(
         and value.get("listened_to_audio") is listens_to_audio
         and value.get("transcript") == str(transcript_path.resolve())
         and value.get("transcript_sha256") == sha256_file(transcript_path)
+        and value.get("script_sha256") == script_sha256
     )
 
 
@@ -695,6 +699,8 @@ def _configuration(
         "max_output_tokens": int(args.max_output_tokens),
         "renderer": RENDERER_NAME,
         "pause_policy": pause_policy,
+        "room_tone_seconds": float(getattr(args, "room_tone_seconds", 0.0)),
+        "script": str(args.script) if getattr(args, "script", None) else None,
         "debug_artifacts": bool(args.debug_artifacts),
         "asr_python": str(asr_python),
         "alignment_backend": args.alignment_backend,
@@ -907,8 +913,10 @@ def run_full_pipeline(
     if not 0.0 <= args.breath_threshold <= 1.0:
         raise FullPipelineError("--breath-threshold must be inside [0, 1]")
     pause_policy = getattr(args, "pause_policy", None) or (
-        "cuts" if output_kind == "video" else "semantic"
+        "cuts" if output_kind == "video" else "original"
     )
+    if getattr(args, "room_tone_seconds", 0.0) < 0:
+        raise FullPipelineError("--room-tone-seconds must not be negative")
     if output_kind == "video" and pause_policy != "cuts":
         raise FullPipelineError("a video output cuts its pauses: --pause-policy cuts")
 
@@ -1309,6 +1317,11 @@ def run_full_pipeline(
         _notify_progress(progress_callback, "gap_recovery", "completed")
     semantic_transcript_path = gap_path
 
+    script_path = getattr(args, "script", None)
+    if script_path is not None:
+        script_path = script_path.expanduser().resolve()
+        if not script_path.is_file():
+            raise FullPipelineError(f"the script {script_path} does not exist")
     planner_arguments = _planner_cli_arguments(
         args=args,
         planner_model=planner_model,
@@ -1324,6 +1337,7 @@ def run_full_pipeline(
         backend=args.planner_backend,
         model=planner_model,
         listens_to_audio=listens_to_audio,
+        script_path=script_path,
     ):
         stages["semantic_plan"] = "cached"
         _notify_progress(progress_callback, "semantic_plan", "cached")
@@ -1335,6 +1349,10 @@ def run_full_pipeline(
         plan_path.unlink(missing_ok=True)
         _notify_progress(progress_callback, "semantic_plan", "started")
         decision_model = decision_models.find(args.planner_backend, planner_model)
+        if decision_model is not None and script_path is not None:
+            raise FullPipelineError(
+                "--script works with the take planner, not with decision models"
+            )
         if decision_model is not None:
             # A decision model answers typed questions per transcript line
             # (voicecut.decision_planner); Kev runs on MLX, in the MLX
@@ -1377,6 +1395,8 @@ def run_full_pipeline(
             ]
             if listens_to_audio:
                 plan_command.extend(["--audio", str(audio)])
+            if script_path is not None:
+                plan_command.extend(["--script", str(script_path)])
         _run(
             "04 TAKE SELECTION",
             plan_command,
@@ -1390,6 +1410,7 @@ def run_full_pipeline(
             backend=args.planner_backend,
             model=planner_model,
             listens_to_audio=listens_to_audio,
+            script_path=script_path,
         ):
             raise FullPipelineError("the take planner did not produce a valid plan")
         stages["semantic_plan"] = "created"
@@ -1427,6 +1448,8 @@ def run_full_pipeline(
                 language_profile.code,
                 "--pause-policy",
                 pause_policy,
+                "--room-tone-seconds",
+                str(float(getattr(args, "room_tone_seconds", 30.0))),
                 "--breath-cleanup",
                 args.breath_cleanup,
                 "--breath-threshold",
@@ -1688,13 +1711,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--pause-policy",
-        choices=("cuts", "semantic"),
+        choices=("original", "cuts", "semantic"),
         default=None,
         help=(
-            "How joins sound: cuts (a video's: the cut, no inserted room tone) "
-            "or semantic (pauses sized by meaning, filled with room tone). "
-            "Defaults to cuts for a video output and semantic for audio; the "
-            "editor asks for cuts when it edits a WAV excerpt of a video."
+            "How joins sound: original (sleepcut default for audio: every "
+            "pause keeps its recorded length, removed sounds become room "
+            "tone), cuts (a video's: the cut, no inserted room tone) or "
+            "semantic (upstream VoiceCut: pauses sized by meaning, long ones "
+            "shortened). Defaults to cuts for a video output."
+        ),
+    )
+    parser.add_argument(
+        "--script",
+        type=Path,
+        default=None,
+        help=(
+            "sleepcut: the text file the narrator read. The planner prefers "
+            "takes that match it; the plan stage writes script_check.json and "
+            "rerecord.md (misreads, skipped lines, ad-libs)."
+        ),
+    )
+    parser.add_argument(
+        "--room-tone-seconds",
+        type=float,
+        default=30.0,
+        help=(
+            "Seconds of silence recorded at the start of the session; the "
+            "original pause policy fills removed sounds from it first "
+            "(falls back to VoiceCut's ambience bank). 0 disables."
         ),
     )
     parser.add_argument(
@@ -1766,7 +1810,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Let the planner listen to each window's audio (a compressed "
             "16 kHz copy) to hear stumbles and resolve ASR errors. auto: on "
-            "for backends that accept audio (Gemini). off keeps the audio "
+            "for backends that accept audio (none since sleepcut removed Gemini). off keeps the audio "
             "local and sends only the transcript."
         ),
     )

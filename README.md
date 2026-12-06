@@ -1,3 +1,10 @@
+> **This is sleepcut**, a fork of [VoiceCut](https://github.com/vectozavr/voicecut)
+> (MIT, by vectozavr) adapted for sleep narration: Claude planner instead of
+> Gemini, original-length pauses filled with room tone, cough and click
+> repair, gentle levelling and review in REAPER. See `CLAUDE.md` and
+> `MANUAL.md`. Everything below is VoiceCut's own README. All credit for
+> VoiceCut belongs to its authors; the LICENSE is unchanged.
+
 <p align="center">
   <img src="desktop/src-tauri/icons/128x128@2x.png" width="128" height="128" alt="VoiceCut app icon">
 </p>

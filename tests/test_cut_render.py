@@ -451,6 +451,7 @@ def test_render_take_plan_end_to_end_with_whisper_fallback(
         audio_path=source,
         plan_path=plan,
         output_dir=tmp_path / "final",
+        pause_policy="semantic",
         breath_cleanup="off",
     )
     assert manifest["status"] == "complete"
@@ -542,3 +543,124 @@ def test_pause_is_found_from_the_waveform_when_alignment_hides_it() -> None:
     assert [join["kind"] for join in joins] == ["pause"]
     runs = _speech_runs(output, signal)
     assert runs[1][0] - runs[0][1] == pytest.approx(PAUSE_CLASSES["none"][1], abs=0.06)
+
+
+# ---------------------------------------------------------------------------
+# sleepcut: the "original" pause policy keeps every pause its recorded length.
+
+PAUSE_TOLERANCE = 0.010  # seconds; the directive's "pauses unchanged"
+
+
+def _gaps(output: np.ndarray, signal) -> list[float]:
+    runs = _speech_runs(output, signal)
+    return [later[0] - earlier[1] for earlier, later in zip(runs, runs[1:])]
+
+
+def _keep_all_but_dropped(words) -> None:
+    _keep(
+        words,
+        [
+            {
+                "first_id": 0,
+                "last_id": 2,
+                "text": "One two. Three,",
+                "break_after": "comma",
+            },
+            {"first_id": 4, "last_id": 4, "text": "five.", "break_after": "sentence"},
+        ],
+    )
+
+
+def test_original_policy_keeps_a_long_clean_pause_exactly() -> None:
+    audio, words, breath = _scene()
+    _keep_all_but_dropped(words)
+    signal, _islands, joins, output, _ = _render(
+        audio, words, breath, policy="original"
+    )
+    source_gaps = _gaps(audio, signal)
+    output_gaps = _gaps(output, signal)
+    # Source: One|two|Three|dropped|five.  The 2 s pause after "two." (which
+    # semantic would shrink to 500 ms) survives to the millisecond.
+    assert source_gaps[1] > PAUSE_CLASSES["paragraph"][2]
+    assert output_gaps[1] == pytest.approx(source_gaps[1], abs=PAUSE_TOLERANCE)
+    assert not any(join["kind"] == "pause" for join in joins)
+
+
+def test_original_policy_cut_keeps_the_narrators_own_pause() -> None:
+    audio, words, breath = _scene()
+    _keep_all_but_dropped(words)
+    signal, _islands, joins, output, _ = _render(
+        audio, words, breath, policy="original"
+    )
+    cut = next(join for join in joins if join["kind"] == "cut")
+    # Between "dropped" (ends 4.30) and "five." (starts 5.20) the narrator
+    # paused 0.90 s; that is longer than the 0.55 s after "Three,".
+    # (Measured from the refined head/tail, so a few ms under the layout.)
+    assert cut["desired_gap_seconds"] == pytest.approx(0.90, abs=0.02)
+    # A cut joins two places in the source, so there is no single recorded
+    # pause to match to 10 ms; it lands within 30 ms of the narrator's own.
+    assert _gaps(output, signal)[2] == pytest.approx(0.90, abs=0.03)
+    # The breath that sat in that pause is gone: room tone only.
+    runs = _speech_runs(output, signal)
+    hop = int(0.005 * RATE)
+    pause = output[int((runs[2][1] + 0.05) * RATE) : int((runs[3][0] - 0.03) * RATE)]
+    frames = len(pause) // hop
+    level = 20 * np.log10(
+        np.sqrt((pause[: frames * hop].reshape(frames, hop) ** 2).mean(axis=1)) + 1e-12
+    )
+    assert level.max() < signal.sound_threshold_db
+
+
+def test_original_policy_replaces_a_breath_but_keeps_the_pause_length() -> None:
+    audio, words, breath = _scene()
+    rng = np.random.default_rng(11)
+    # A breath in the middle of the long 2 s pause after "two.".
+    audio[int(2.0 * RATE) : int(2.4 * RATE)] += (
+        0.01 * rng.standard_normal(int(0.4 * RATE))
+    ).astype(np.float32)
+    breath[200:240] = 0.95
+    _keep_all_but_dropped(words)
+    signal, _islands, joins, output, _ = _render(
+        audio, words, breath, policy="original"
+    )
+    pause = next(join for join in joins if join["kind"] == "pause")
+    assert pause["desired_gap_seconds"] == pytest.approx(
+        pause["original_gap_seconds"] - 2 * 0.02, abs=0.05
+    ) or pause["desired_gap_seconds"] > 1.5
+    runs = _speech_runs(output, signal)
+    assert runs[2][0] - runs[1][1] == pytest.approx(2.0, abs=PAUSE_TOLERANCE + 0.02)
+    hop = int(0.005 * RATE)
+    gap = output[int((runs[1][1] + 0.05) * RATE) : int((runs[2][0] - 0.05) * RATE)]
+    frames = len(gap) // hop
+    level = 20 * np.log10(
+        np.sqrt((gap[: frames * hop].reshape(frames, hop) ** 2).mean(axis=1)) + 1e-12
+    )
+    assert level.max() < signal.sound_threshold_db
+
+
+def test_session_room_tone_comes_from_the_first_seconds() -> None:
+    rng = np.random.default_rng(3)
+    audio = (FLOOR * rng.standard_normal(12 * RATE)).astype(np.float32)
+    words = []
+    for index, start in enumerate([6.0, 8.0, 10.0]):
+        audio[int(start * RATE) : int((start + 0.4) * RATE)] += _tone(0.4)
+        words.append(
+            PlanWord(
+                id=index,
+                text="w",
+                start=start,
+                end=start + 0.4,
+                core_start=start,
+                core_end=start + 0.4,
+            )
+        )
+    signal = analyze_signal(
+        audio,
+        RATE,
+        word_spans=[(w.core_start, w.core_end) for w in words],
+        breath=np.zeros(12 * 100 + 1, np.float32),
+    )
+    bank = build_ambience_bank(signal, words, len(audio), session_room_tone_seconds=5)
+    assert bank.status == "session"
+    assert all(end <= 5 * RATE for _start, end in bank.runs)
+    assert build_ambience_bank(signal, words, len(audio)).status != "session"
