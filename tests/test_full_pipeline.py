@@ -53,18 +53,18 @@ def _args(tmp_path: Path, source: Path):
             "--mfa-num-jobs",
             "2",
             "--planner-backend",
-            "gemini",
+            "claude",
             "--planner-model",
-            "gemini-3.6-flash",
+            "claude-sonnet-5-5",
         ]
     )
 
 
-def _fake_gemini_preflight(**_: object) -> PlannerRuntimeConfiguration:
+def _fake_claude_preflight(**_: object) -> PlannerRuntimeConfiguration:
     return PlannerRuntimeConfiguration(
-        provider="gemini",
+        provider="claude",
         base_url=None,
-        api_key_env="GEMINI_API_KEY",
+        api_key_env="ANTHROPIC_API_KEY",
     )
 
 
@@ -149,7 +149,7 @@ def test_full_pipeline_runs_every_stage_and_then_uses_cache(
         '{"status":',
         encoding="utf-8",
     )
-    monkeypatch.setenv("GEMINI_API_KEY", "selected-secret")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "selected-secret")
     monkeypatch.setenv("OPENAI_API_KEY", "unrelated-secret")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "unrelated-secret")
 
@@ -194,9 +194,9 @@ def test_full_pipeline_runs_every_stage_and_then_uses_cache(
         )
         module = command[command.index("-m") + 1]
         if module == "voicecut.take_planner":
-            assert environment["GEMINI_API_KEY"] == "selected-secret"  # type: ignore[index]
+            assert environment["ANTHROPIC_API_KEY"] == "selected-secret"  # type: ignore[index]
         else:
-            assert "GEMINI_API_KEY" not in environment
+            assert "ANTHROPIC_API_KEY" not in environment
         assert "OPENAI_API_KEY" not in environment
         assert "DEEPSEEK_API_KEY" not in environment
         audio = args.work_dir / "00_media/source_audio.wav"
@@ -226,9 +226,9 @@ def test_full_pipeline_runs_every_stage_and_then_uses_cache(
                 {
                     "status": "complete",
                     "planner": "take_planner_v1",
-                    "listened_to_audio": True,
-                    "backend": "gemini",
-                    "model": "gemini-3.6-flash",
+                    "listened_to_audio": False,
+                    "backend": "claude",
+                    "model": "claude-sonnet-5-5",
                     "transcript": str(transcript.resolve()),
                     "transcript_sha256": sha256_file(transcript),
                 },
@@ -246,7 +246,7 @@ def test_full_pipeline_runs_every_stage_and_then_uses_cache(
             assert command[command.index("--mfa-num-jobs") + 1] == "2"
             assert command[command.index("--breath-cleanup") + 1] == "replace"
             assert command[command.index("--breath-threshold") + 1] == "0.5"
-            assert command[command.index("--pause-policy") + 1] == "semantic"
+            assert command[command.index("--pause-policy") + 1] == "original"
             output_dir = Path(command[command.index("--output-dir") + 1])
             output_dir.mkdir(parents=True)
             final_cut = output_dir / "final_cut.wav"
@@ -262,7 +262,7 @@ def test_full_pipeline_runs_every_stage_and_then_uses_cache(
                     "alignment_backend": "mfa",
                     "mfa_version": "3.4.1",
                     "mfa_model": "english_us_arpa",
-                    "pause_policy": "semantic",
+                    "pause_policy": "original",
                     "breath_cleanup_mode": "replace",
                     "breath_threshold": 0.5,
                     "source_audio_sha256": audio_sha,
@@ -283,7 +283,7 @@ def test_full_pipeline_runs_every_stage_and_then_uses_cache(
         runner=fake_runner,
         media_preparer=fake_media_preparer,
         audio_publisher=fake_audio_publisher,
-        planner_preflight=_fake_gemini_preflight,
+        planner_preflight=_fake_claude_preflight,
     )
     assert len(calls) == 6
     assert publication_calls == 1
@@ -312,7 +312,7 @@ def test_full_pipeline_runs_every_stage_and_then_uses_cache(
     assert configuration["breath_cleanup"] == "replace"
     assert configuration["breath_threshold"] == 0.5
     assert configuration["planner"] == "take_planner_v1"
-    assert configuration["planner_listens_to_audio"] is True
+    assert configuration["planner_listens_to_audio"] is False
     assert configuration["renderer"] == "cut_render_v1"
     assert created["output"] == str((tmp_path / "edited.mp3").absolute())
 
@@ -333,7 +333,7 @@ def test_full_pipeline_runs_every_stage_and_then_uses_cache(
         runner=fake_runner,
         media_preparer=unexpected_media,
         audio_publisher=unexpected_media,
-        planner_preflight=_fake_gemini_preflight,
+        planner_preflight=_fake_claude_preflight,
     )
     assert [command[command.index("-m") + 1] for command in calls] == [
         "voicecut.ctc_enrich"
@@ -356,7 +356,7 @@ def test_full_pipeline_runs_every_stage_and_then_uses_cache(
         runner=fake_runner,
         media_preparer=unexpected_media,
         audio_publisher=unexpected_media,
-        planner_preflight=_fake_gemini_preflight,
+        planner_preflight=_fake_claude_preflight,
     )
     assert [command[command.index("-m") + 1] for command in calls] == [
         "voicecut.ctc_enrich"
@@ -369,7 +369,7 @@ def test_full_pipeline_runs_every_stage_and_then_uses_cache(
         runner=unexpected_runner,
         media_preparer=unexpected_media,
         audio_publisher=unexpected_media,
-        planner_preflight=_fake_gemini_preflight,
+        planner_preflight=_fake_claude_preflight,
     )
     assert set(cached["stages"].values()) == {"cached"}
     assert cached["output_sha256"] == created["output_sha256"]
@@ -456,9 +456,9 @@ def test_russian_profile_bypasses_english_ctc_and_propagates_language(
                 {
                     "status": "complete",
                     "planner": "take_planner_v1",
-                    "listened_to_audio": True,
-                    "backend": "gemini",
-                    "model": "gemini-3.6-flash",
+                    "listened_to_audio": False,
+                    "backend": "claude",
+                    "model": "claude-sonnet-5-5",
                     "transcript": str(transcript.resolve()),
                     "transcript_sha256": sha256_file(transcript),
                 },
@@ -481,7 +481,7 @@ def test_russian_profile_bypasses_english_ctc_and_propagates_language(
                     "alignment_backend": "mfa",
                     "mfa_version": "3.4.1",
                     "mfa_model": russian_mfa_model,
-                    "pause_policy": "semantic",
+                    "pause_policy": "original",
                     "breath_cleanup_mode": "replace",
                     "breath_threshold": 0.5,
                     "source_audio_sha256": audio_sha,
@@ -515,7 +515,7 @@ def test_russian_profile_bypasses_english_ctc_and_propagates_language(
         runner=fake_runner,
         media_preparer=fake_media_preparer,
         audio_publisher=fake_audio_publisher,
-        planner_preflight=_fake_gemini_preflight,
+        planner_preflight=_fake_claude_preflight,
     )
 
     modules = [command[command.index("-m") + 1] for command in calls]
@@ -640,9 +640,9 @@ def test_optional_ctc_process_failure_completes_with_whisper_passthrough(
                 {
                     "status": "complete",
                     "planner": "take_planner_v1",
-                    "listened_to_audio": True,
-                    "backend": "gemini",
-                    "model": "gemini-3.6-flash",
+                    "listened_to_audio": False,
+                    "backend": "claude",
+                    "model": "claude-sonnet-5-5",
                     "transcript": str(transcript_path.resolve()),
                     "transcript_sha256": sha256_file(transcript_path),
                     "fallbacks": [
@@ -672,7 +672,7 @@ def test_optional_ctc_process_failure_completes_with_whisper_passthrough(
                     "alignment_backend": "mfa",
                     "mfa_version": "3.4.1",
                     "mfa_model": "english_us_arpa",
-                    "pause_policy": "semantic",
+                    "pause_policy": "original",
                     "breath_cleanup_mode": "replace",
                     "breath_threshold": 0.5,
                     "source_audio_sha256": audio_sha,
@@ -708,7 +708,7 @@ def test_optional_ctc_process_failure_completes_with_whisper_passthrough(
         runner=fake_runner,
         media_preparer=fake_media_preparer,
         audio_publisher=fake_audio_publisher,
-        planner_preflight=_fake_gemini_preflight,
+        planner_preflight=_fake_claude_preflight,
     )
 
     assert Path(result["output"]).read_bytes() == b"published degraded audio"
@@ -903,9 +903,9 @@ def test_full_pipeline_routes_video_input_to_video_publication(
                 {
                     "status": "complete",
                     "planner": "take_planner_v1",
-                    "listened_to_audio": True,
-                    "backend": "gemini",
-                    "model": "gemini-3.6-flash",
+                    "listened_to_audio": False,
+                    "backend": "claude",
+                    "model": "claude-sonnet-5-5",
                     "transcript": str(transcript.resolve()),
                     "transcript_sha256": sha256_file(transcript),
                 },
@@ -976,7 +976,7 @@ def test_full_pipeline_routes_video_input_to_video_publication(
         media_preparer=fake_media_preparer,
         audio_publisher=unexpected_audio,
         video_publisher=fake_video_publisher,
-        planner_preflight=_fake_gemini_preflight,
+        planner_preflight=_fake_claude_preflight,
     )
 
     assert len(calls) == 6
@@ -993,7 +993,7 @@ def test_planner_preflight_fails_before_media_work(tmp_path: Path) -> None:
     media_called = False
 
     def failed_preflight(**_: object) -> PlannerRuntimeConfiguration:
-        raise RuntimeError("GEMINI_API_KEY is missing")
+        raise RuntimeError("ANTHROPIC_API_KEY is missing")
 
     def unexpected_media(*_: object, **__: object) -> dict[str, object]:
         nonlocal media_called
@@ -1002,7 +1002,7 @@ def test_planner_preflight_fails_before_media_work(tmp_path: Path) -> None:
 
     with pytest.raises(
         FullPipelineError,
-        match="planner preflight failed: GEMINI_API_KEY is missing",
+        match="planner preflight failed: ANTHROPIC_API_KEY is missing",
     ):
         run_full_pipeline(
             _args(tmp_path, source),
@@ -1094,13 +1094,13 @@ def test_planner_environment_retains_only_selected_standard_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "selected")
-    monkeypatch.setenv("GEMINI_API_KEY", "unrelated")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "unrelated")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "unrelated")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://endpoint.example.test/v1")
 
     planner_environment = _subprocess_environment(planner_backend="openai")
     assert planner_environment["OPENAI_API_KEY"] == "selected"
-    assert "GEMINI_API_KEY" not in planner_environment
+    assert "ANTHROPIC_API_KEY" not in planner_environment
     assert "DEEPSEEK_API_KEY" not in planner_environment
     assert "OPENAI_BASE_URL" not in planner_environment
 
@@ -1134,7 +1134,7 @@ def test_full_pipeline_reports_progress_callback_stage_sequence(
     source = tmp_path / "source.wav"
     source.write_bytes(b"source media")
     args = _args(tmp_path, source)
-    monkeypatch.setenv("GEMINI_API_KEY", "selected-secret")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "selected-secret")
 
     def fake_media_preparer(input_path: Path, output_dir: Path):
         output_dir.mkdir(parents=True)
@@ -1186,9 +1186,9 @@ def test_full_pipeline_reports_progress_callback_stage_sequence(
                 {
                     "status": "complete",
                     "planner": "take_planner_v1",
-                    "listened_to_audio": True,
-                    "backend": "gemini",
-                    "model": "gemini-3.6-flash",
+                    "listened_to_audio": False,
+                    "backend": "claude",
+                    "model": "claude-sonnet-5-5",
                     "transcript": str(transcript.resolve()),
                     "transcript_sha256": sha256_file(transcript),
                 },
@@ -1209,7 +1209,7 @@ def test_full_pipeline_reports_progress_callback_stage_sequence(
                     "alignment_backend": "mfa",
                     "mfa_version": "3.4.1",
                     "mfa_model": "english_us_arpa",
-                    "pause_policy": "semantic",
+                    "pause_policy": "original",
                     "breath_cleanup_mode": "replace",
                     "breath_threshold": 0.5,
                     "source_audio_sha256": audio_sha,
@@ -1231,7 +1231,7 @@ def test_full_pipeline_reports_progress_callback_stage_sequence(
         runner=fake_runner,
         media_preparer=fake_media_preparer,
         audio_publisher=fake_audio_publisher,
-        planner_preflight=_fake_gemini_preflight,
+        planner_preflight=_fake_claude_preflight,
         progress_callback=events.append,
     )
     stage_order = [
@@ -1257,7 +1257,7 @@ def test_full_pipeline_reports_progress_callback_stage_sequence(
         runner=fake_runner,
         media_preparer=fake_media_preparer,
         audio_publisher=fake_audio_publisher,
-        planner_preflight=_fake_gemini_preflight,
+        planner_preflight=_fake_claude_preflight,
         progress_callback=events.append,
     )
     assert [(event["stage"], event["status"]) for event in events] == [
@@ -1295,7 +1295,7 @@ def test_full_pipeline_reports_progress_callback_stage_sequence(
         runner=russian_runner,
         media_preparer=fake_media_preparer,
         audio_publisher=russian_publisher,
-        planner_preflight=_fake_gemini_preflight,
+        planner_preflight=_fake_claude_preflight,
         progress_callback=events.append,
     )
     statuses = {event["stage"]: event["status"] for event in events}
@@ -1327,7 +1327,7 @@ def test_full_pipeline_reports_progress_callback_stage_sequence(
         runner=verbatim_runner,
         media_preparer=fake_media_preparer,
         audio_publisher=russian_publisher,
-        planner_preflight=_fake_gemini_preflight,
+        planner_preflight=_fake_claude_preflight,
         progress_callback=events.append,
     )
     assert "voicecut.ctc_enrich" not in modules
@@ -1338,25 +1338,20 @@ def test_full_pipeline_reports_progress_callback_stage_sequence(
     assert read_json(args.work_dir / "pipeline_config.json")["asr"] == "crisperwhisper"
 
 
-def test_only_gemini_models_hear_the_audio(tmp_path: Path) -> None:
+def test_no_planner_hears_the_audio(tmp_path: Path) -> None:
+    """sleepcut removed Gemini, the only backend that listened."""
+
     source = tmp_path / "talk.wav"
     source.write_bytes(b"")
 
     def listens(*arguments: str) -> bool:
         return _planner_listens(build_parser().parse_args([str(source), *arguments]))
 
-    assert listens("--planner-backend", "gemini") is True
-    assert listens("--planner-model", "gemini-3.1-pro-preview") is True
-    # Gemma models on the Gemini API read the transcript only.
-    assert listens("--planner-model", "gemma-4-31b-it") is False
-    assert listens("--planner-model", "gemini-3.8-flash") is True
-    assert (
-        listens("--planner-model", "gemini-3.8-flash", "--planner-audio", "off")
-        is False
-    )
+    assert listens() is False
+    assert listens("--planner-backend", "claude") is False
     assert listens("--planner-backend", "deepseek") is False
-    with pytest.raises(FullPipelineError, match="gemma-4-31b-it"):
-        listens("--planner-model", "gemma-4-31b-it", "--planner-audio", "on")
+    with pytest.raises(FullPipelineError):
+        listens("--planner-backend", "claude", "--planner-audio", "on")
 
 
 def test_the_pause_policy_can_be_chosen_for_an_audio_output(tmp_path: Path) -> None:
@@ -1376,7 +1371,7 @@ def test_the_pause_policy_can_be_chosen_for_an_audio_output(tmp_path: Path) -> N
 
     with pytest.raises(Stop):
         run_full_pipeline(
-            args, media_preparer=stop, planner_preflight=_fake_gemini_preflight
+            args, media_preparer=stop, planner_preflight=_fake_claude_preflight
         )
     assert (
         read_json(tmp_path / "work" / "pipeline_config.json")["pause_policy"] == "cuts"
@@ -1399,7 +1394,7 @@ def test_other_planner_or_render_settings_reuse_the_earlier_stages(
 
     source = tmp_path / "source.wav"
     source.write_bytes(b"source media")
-    monkeypatch.setenv("GEMINI_API_KEY", "selected-secret")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "selected-secret")
     modules: list[str] = []
 
     def fake_media_preparer(input_path: Path, output_dir: Path):
@@ -1425,7 +1420,11 @@ def test_other_planner_or_render_settings_reuse_the_earlier_stages(
     def fake_runner(command: list[str], **_: object) -> None:
         module = command[command.index("-m") + 1]
         modules.append(module)
-        audio_sha = sha256_file(Path(command[command.index("--audio") + 1]))
+        audio_sha = (
+            sha256_file(Path(command[command.index("--audio") + 1]))
+            if "--audio" in command
+            else None
+        )
 
         def option(name: str) -> str:
             return command[command.index(name) + 1]
@@ -1450,8 +1449,8 @@ def test_other_planner_or_render_settings_reuse_the_earlier_stages(
                 {
                     "status": "complete",
                     "planner": "take_planner_v1",
-                    "listened_to_audio": True,
-                    "backend": "gemini",
+                    "listened_to_audio": False,
+                    "backend": "claude",
                     "model": option("--planner-model"),
                     "transcript": str(transcript.resolve()),
                     "transcript_sha256": sha256_file(transcript),
@@ -1475,7 +1474,7 @@ def test_other_planner_or_render_settings_reuse_the_earlier_stages(
                     "alignment_backend": "mfa",
                     "mfa_version": "3.4.1",
                     "mfa_model": "english_us_arpa",
-                    "pause_policy": "semantic",
+                    "pause_policy": "original",
                     "breath_cleanup_mode": option("--breath-cleanup"),
                     "breath_threshold": float(option("--breath-threshold")),
                     "source_audio_sha256": audio_sha,
@@ -1503,10 +1502,10 @@ def test_other_planner_or_render_settings_reuse_the_earlier_stages(
             runner=fake_runner,
             media_preparer=fake_media_preparer,
             audio_publisher=fake_audio_publisher,
-            planner_preflight=_fake_gemini_preflight,
+            planner_preflight=_fake_claude_preflight,
         )
 
-    first = run("gemini-3.6-flash", "replace")
+    first = run("claude-sonnet-5-5", "replace")
     assert modules == [
         "media",
         "voicecut.analyze",
@@ -1526,7 +1525,7 @@ def test_other_planner_or_render_settings_reuse_the_earlier_stages(
         source_settings["language"] == "en" and "planner_model" not in source_settings
     )
     plan_settings = read_json(Path(first["plan_work_dir"]) / "stage_config.json")
-    assert plan_settings["planner_model"] == "gemini-3.6-flash"
+    assert plan_settings["planner_model"] == "claude-sonnet-5-5"
     assert "breath_cleanup" not in plan_settings
 
     other_model = run("gemini-3.6-pro", "replace")
@@ -1542,7 +1541,7 @@ def test_other_planner_or_render_settings_reuse_the_earlier_stages(
     assert other_breaths["work_dir"] != other_model["work_dir"]
 
     # Back to the first settings: every stage of that run is still there.
-    again = run("gemini-3.6-flash", "replace")
+    again = run("claude-sonnet-5-5", "replace")
     assert modules == []
     assert again["work_dir"] == first["work_dir"]
     assert {

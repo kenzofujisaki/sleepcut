@@ -85,6 +85,16 @@ AMBIENCE_CROSSFADE_SECONDS = 0.030
 # Fallback when no run meets the above: shorter runs closer to the words.
 AMBIENCE_SHORT_MIN_RUN_SECONDS = 0.08
 AMBIENCE_SHORT_GUARD_SECONDS = 0.03
+# sleepcut: the narrator records this much room tone at the start of every
+# session; the "original" pause policy fills removed sounds from it first.
+DEFAULT_ROOM_TONE_SECONDS = 30.0
+SESSION_ROOM_TONE_MIN_SECONDS = 2.0
+# Last resort when nothing is within 3 dB of the floor: the quietest stretch
+# away from words, so a pause is still room tone and never digital silence.
+QUIETEST_FALLBACK_SECONDS = 0.5
+PAUSE_POLICIES = ("original", "semantic", "cuts")
+# Policies that insert room tone at joins (and at the start and end).
+ROOM_TONE_POLICIES = frozenset({"original", "semantic"})
 
 
 class CutRenderError(RuntimeError):
@@ -557,7 +567,29 @@ def build_ambience_bank(
     signal: SignalAnalysis,
     words: Sequence[PlanWord],
     total_samples: int,
+    *,
+    session_room_tone_seconds: float = 0.0,
 ) -> AmbienceBank:
+    if session_room_tone_seconds > 0:
+        limit = int(session_room_tone_seconds * signal.sample_rate)
+        session = [
+            (start, min(end, limit))
+            for start, end in quiet_runs(
+                signal,
+                words,
+                total_samples,
+                guard_seconds=AMBIENCE_WORD_GUARD_SECONDS,
+                minimum_seconds=AMBIENCE_MIN_RUN_SECONDS,
+            )
+            if start < limit
+            and min(end, limit) - start
+            >= AMBIENCE_MIN_RUN_SECONDS * signal.sample_rate
+        ]
+        total = sum(end - start for start, end in session)
+        if total >= SESSION_ROOM_TONE_MIN_SECONDS * signal.sample_rate:
+            return AmbienceBank(
+                runs=session, sample_rate=signal.sample_rate, status="session"
+            )
     runs = quiet_runs(
         signal,
         words,
@@ -578,8 +610,46 @@ def build_ambience_bank(
         guard_seconds=AMBIENCE_SHORT_GUARD_SECONDS,
         minimum_seconds=AMBIENCE_SHORT_MIN_RUN_SECONDS,
     )
-    status = "short_runs" if runs else "unavailable"
-    return AmbienceBank(runs=runs, sample_rate=signal.sample_rate, status=status)
+    if runs:
+        return AmbienceBank(
+            runs=runs, sample_rate=signal.sample_rate, status="short_runs"
+        )
+    # Only the "original" policy (which asks for session room tone) takes the
+    # quietest stretch; upstream policies keep upstream's "unavailable".
+    quietest = (
+        quietest_run(signal, words, total_samples)
+        if session_room_tone_seconds > 0
+        else None
+    )
+    if quietest is not None:
+        return AmbienceBank(
+            runs=[quietest], sample_rate=signal.sample_rate, status="quietest"
+        )
+    return AmbienceBank(runs=[], sample_rate=signal.sample_rate, status="unavailable")
+
+
+def quietest_run(
+    signal: SignalAnalysis,
+    words: Sequence[PlanWord],
+    total_samples: int,
+) -> tuple[int, int] | None:
+    """The quietest ``QUIETEST_FALLBACK_SECONDS`` window clear of every word."""
+
+    width = int(QUIETEST_FALLBACK_SECONDS / HOP_SECONDS)
+    if len(signal.db) <= width:
+        return None
+    blocked = np.zeros(len(signal.db), bool)
+    for word in words:
+        blocked[signal.frame(word.start - 0.05) : signal.frame(word.end + 0.05) + 1] = True
+    energy = np.convolve(10 ** (signal.db / 10.0), np.ones(width), mode="valid")
+    blocked_any = np.convolve(blocked.astype(float), np.ones(width), mode="valid") > 0
+    energy[blocked_any] = np.inf
+    best = int(np.argmin(energy))
+    if not np.isfinite(energy[best]):
+        return None
+    start = int(best * HOP_SECONDS * signal.sample_rate)
+    end = min(total_samples, int((best + width) * HOP_SECONDS * signal.sample_rate))
+    return (start, end)
 
 
 def quiet_runs(
@@ -769,7 +839,7 @@ def plan_timeline(
     a longer one is shortened, and a noisy one is cleaned.
     """
 
-    del pause_policy
+    keep_lengths = pause_policy == "original"
     kept = [word for word in words if word.kept]
     if not kept:
         raise CutRenderError("the plan keeps no words")
@@ -856,11 +926,17 @@ def plan_timeline(
             )
             lo, target, hi = PAUSE_CLASSES[pause_class]
             gap = run_end - run_start
-            if clean and gap <= hi:
+            if clean and (gap <= hi or keep_lengths):
                 continue
             # Keep the crossfades inside the pause, clear of the words.
             run_start += EDGE_MARGIN_SECONDS
             run_end -= EDGE_MARGIN_SECONDS
+            if keep_lengths:
+                # The pause keeps its exact recorded length; only its content
+                # (a breath, click or noise) is replaced with room tone.
+                desired = run_end - run_start
+            else:
+                desired = target if gap > hi else max(gap, lo)
             current.last_word = left.id
             current.end = run_start
             islands.append(current)
@@ -872,7 +948,7 @@ def plan_timeline(
                     "contiguous_in_source": True,
                     "pause_class": pause_class,
                     "original_gap_seconds": gap,
-                    "desired_gap_seconds": target if gap > hi else max(gap, lo),
+                    "desired_gap_seconds": desired,
                     "left_tail": run_start,
                     "right_head": run_end,
                     "left_status": "quiet",
@@ -890,6 +966,16 @@ def plan_timeline(
             pause_class = (
                 left.break_after if left.break_after in PAUSE_CLASSES else "none"
             )
+            desired = PAUSE_CLASSES[pause_class][1]
+            if keep_lengths:
+                desired = natural_cut_gap(
+                    words=words,
+                    left=left,
+                    right=right,
+                    tail=tail,
+                    head=next_head,
+                    minimum=PAUSE_CLASSES[pause_class][0],
+                )
             joins.append(
                 {
                     "kind": "cut",
@@ -898,7 +984,7 @@ def plan_timeline(
                     "contiguous_in_source": False,
                     "pause_class": pause_class,
                     "original_gap_seconds": next_head - tail,
-                    "desired_gap_seconds": PAUSE_CLASSES[pause_class][1],
+                    "desired_gap_seconds": desired,
                     "left_tail": tail,
                     "right_head": next_head,
                     "left_status": tail_status,
@@ -912,6 +998,29 @@ def plan_timeline(
         join["tail_dense"] = join["left_status"] == "limit"
         join["head_dense"] = join["right_status"] == "limit"
     return islands, joins
+
+
+def natural_cut_gap(
+    *,
+    words: Sequence[PlanWord],
+    left: PlanWord,
+    right: PlanWord,
+    tail: float,
+    head: float,
+    minimum: float,
+) -> float:
+    """The pause a cut keeps under the "original" policy.
+
+    The removed attempt sits between ``left`` and ``right``.  The narrator's own
+    pause is the silence after ``left`` (before the removed attempt began) or
+    the silence before ``right`` (before the retake began), whichever is
+    longer: the narrator breathed and settled there.  It is never shorter than
+    the class minimum, so a flub spoken with no gap still gets a pause.
+    """
+
+    after_left = words[left.id + 1].core_start - tail if left.id + 1 < len(words) else 0.0
+    before_right = head - words[right.id - 1].core_end if right.id > 0 else 0.0
+    return max(minimum, after_left, before_right, 0.0)
 
 
 def build_pieces(
@@ -993,7 +1102,7 @@ def build_pieces(
         remainder = max(0.0, need - use_left - use_right)
         ends[index] = seconds_to_sample(tail + use_left)
         starts[index + 1] = seconds_to_sample(head - use_right)
-        if pause_policy == "semantic":
+        if pause_policy in ROOM_TONE_POLICIES:
             room_tone[index] = round(remainder * sample_rate)
         join["used_left_silence_seconds"] = use_left
         join["used_right_silence_seconds"] = use_right
@@ -1002,7 +1111,9 @@ def build_pieces(
         join["silent_room_tone"] = room_tone[index] > 0 and not bank.runs
 
     pieces: list[Piece] = []
-    lead = int(LEAD_IN_SECONDS * sample_rate) if pause_policy == "semantic" else 0
+    lead = (
+        int(LEAD_IN_SECONDS * sample_rate) if pause_policy in ROOM_TONE_POLICIES else 0
+    )
     if lead:
         pieces.append(
             Piece(
@@ -1040,7 +1151,9 @@ def build_pieces(
                 )
             )
     tail_length = (
-        int(LEAD_OUT_SECONDS * sample_rate) if pause_policy == "semantic" else 0
+        int(LEAD_OUT_SECONDS * sample_rate)
+        if pause_policy in ROOM_TONE_POLICIES
+        else 0
     )
     if tail_length:
         pieces.append(
@@ -1209,7 +1322,8 @@ def render_take_plan(
     plan_path: Path,
     output_dir: Path,
     language: str = "en",
-    pause_policy: str = "semantic",
+    pause_policy: str = "original",
+    room_tone_seconds: float = DEFAULT_ROOM_TONE_SECONDS,
     breath_cleanup: str = "replace",
     breath_threshold: float = BREATH_PROBABILITY,
     mfa_prefix: Path = DEFAULT_MFA_PREFIX,
@@ -1218,8 +1332,8 @@ def render_take_plan(
     mfa_num_jobs: int = 4,
     respiro_cache_root: Path | None = None,
 ) -> dict[str, Any]:
-    if pause_policy not in {"semantic", "cuts"}:
-        raise ValueError("pause_policy must be semantic or cuts")
+    if pause_policy not in PAUSE_POLICIES:
+        raise ValueError(f"pause_policy must be one of {', '.join(PAUSE_POLICIES)}")
     audio_path = audio_path.resolve()
     plan_path = plan_path.resolve()
     output_dir = output_dir.resolve()
@@ -1295,6 +1409,9 @@ def render_take_plan(
         except Exception as error:  # noqa: BLE001 - detector failure keeps energy evidence
             print(f"warning: breath detector failed: {error}", file=sys.stderr)
             breath_status = "detector_failed_energy_only"
+    if breath is not None:
+        # sleepcut labels each edit (breath, cough, click...) from these.
+        np.save(output_dir / "breath_probabilities.npy", breath.astype(np.float32))
     progress.report(85, 100, "rendering")
     signal = analyze_signal(
         mono,
@@ -1310,7 +1427,19 @@ def render_take_plan(
         pause_policy=pause_policy,
         use_breath=use_breath,
     )
-    bank = build_ambience_bank(signal, words, total_samples)
+    bank = build_ambience_bank(
+        signal,
+        words,
+        total_samples,
+        session_room_tone_seconds=(
+            room_tone_seconds if pause_policy == "original" else 0.0
+        ),
+    )
+    if pause_policy == "original" and not bank.runs:
+        raise CutRenderError(
+            "no room tone anywhere in the recording; the original pause policy "
+            "never fills a pause with digital silence"
+        )
     pieces = build_pieces(
         islands=islands,
         joins=joins,
@@ -1357,6 +1486,7 @@ def render_take_plan(
         "status": "safe",
         "delivery_status": "complete",
         "pause_policy": pause_policy,
+        "room_tone_seconds": room_tone_seconds,
         "language": language,
         "source_audio": str(audio_path),
         "source_audio_sha256": sha256_file(audio_path),
@@ -1373,6 +1503,7 @@ def render_take_plan(
         },
         "alignment": alignment,
         "breath_detection": breath_status,
+        "breath_hop_seconds": RESPIRO_HOP_SECONDS,
         "ambience": {"status": bank.status, "runs": len(bank.runs)},
         "pause_classes": {key: list(value) for key, value in PAUSE_CLASSES.items()},
         "words": [asdict(word) for word in words],
@@ -1395,6 +1526,7 @@ def render_take_plan(
         "delivery_status": "complete",
         "language": language,
         "pause_policy": pause_policy,
+        "room_tone_seconds": room_tone_seconds,
         "breath_cleanup_mode": breath_cleanup,
         "breath_threshold": breath_threshold,
         "breath_cleanup_status": breath_status,
@@ -1436,7 +1568,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--language", choices=("en", "ru"), default="en")
     parser.add_argument(
-        "--pause-policy", choices=("semantic", "cuts"), default="semantic"
+        "--pause-policy", choices=PAUSE_POLICIES, default="original"
+    )
+    parser.add_argument(
+        "--room-tone-seconds", type=float, default=DEFAULT_ROOM_TONE_SECONDS
     )
     parser.add_argument(
         "--breath-cleanup", choices=("off", "replace"), default="replace"
@@ -1458,6 +1593,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         output_dir=args.output_dir,
         language=args.language,
         pause_policy=args.pause_policy,
+        room_tone_seconds=args.room_tone_seconds,
         breath_cleanup=args.breath_cleanup,
         mfa_prefix=args.mfa_prefix,
         mfa_cache_root=args.mfa_cache_root,

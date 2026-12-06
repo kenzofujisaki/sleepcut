@@ -237,7 +237,7 @@ echo "Activate it with:"
 echo "  source \"${VENV_DIR}/bin/activate\""
 echo
 echo "Then add an API key to ${PROJECT_DIR}/.env and run:"
-echo "  voicecut input.wav -o input_edited.wav --planner-backend gemini"
+echo "  voicecut input.wav -o input_edited.wav --planner-backend claude"
 echo
 echo "Or open the browser editor with:"
 echo "  voicecut-editor input.wav"

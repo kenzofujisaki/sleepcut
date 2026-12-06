@@ -963,6 +963,9 @@ class TakePlanner:
         digest = hashlib.sha256()
         digest.update(self.backend.backend_name.encode())
         digest.update(self.backend.model.encode())
+        # sleepcut: the system instruction carries the episode script, so a
+        # changed script must not reuse an answer planned against the old one.
+        digest.update(str(getattr(self.backend, "system_instruction", "")).encode())
         digest.update(prompt.encode())
         for part in media:
             digest.update(hashlib.sha256(part.data).digest())
@@ -1261,6 +1264,7 @@ def run_take_planner(
     window_seconds: float = DEFAULT_WINDOW_SECONDS,
     lookahead_seconds: float = DEFAULT_LOOKAHEAD_SECONDS,
     review: bool = True,
+    script_path: Path | None = None,
 ) -> dict[str, Any]:
     """Plan the edit and write ``take_plan.json`` into ``output_dir``."""
 
@@ -1303,6 +1307,8 @@ def run_take_planner(
         "language": language,
         "transcript": str(transcript_path),
         "transcript_sha256": sha256_file(transcript_path),
+        "script": str(script_path.resolve()) if script_path is not None else None,
+        "script_sha256": sha256_file(script_path) if script_path is not None else None,
         "audio": str(audio_path.resolve()) if audio_path is not None else None,
         "listened_to_audio": audio is not None,
         "window_seconds": window_seconds,
@@ -1340,6 +1346,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--no-review", action="store_true")
     parser.add_argument(
+        "--script",
+        type=Path,
+        help="sleepcut: the text the narrator read; guides take choice and "
+        "writes script_check.json and rerecord.md.",
+    )
+    parser.add_argument(
         "--max-output-tokens", type=int, default=DEFAULT_PLANNER_MAX_OUTPUT_TOKENS
     )
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
@@ -1349,16 +1361,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+    system_instruction = SYSTEM_INSTRUCTION
+    if args.script is not None:
+        from sleepcut.script import load_script, script_system_instruction
+
+        system_instruction = script_system_instruction(
+            SYSTEM_INSTRUCTION, load_script(args.script)
+        )
     backend = create_planner_backend(
         provider=args.planner_backend,
         model=args.planner_model,
         env_file=args.env_file.resolve(),
         max_output_tokens=args.max_output_tokens,
-        system_instruction=SYSTEM_INSTRUCTION,
+        system_instruction=system_instruction,
         base_url=args.planner_base_url,
         api_key_env=args.planner_api_key_env,
         think=think_setting(args.planner_think),
-        gemini_temperature=None,
     )
     try:
         plan = run_take_planner(
@@ -1370,9 +1388,18 @@ def main(argv: Sequence[str] | None = None) -> None:
             window_seconds=args.window_seconds,
             lookahead_seconds=args.lookahead_seconds,
             review=not args.no_review,
+            script_path=args.script,
         )
     finally:
         backend.close()
+    if args.script is not None:
+        from sleepcut.script import write_script_reports
+
+        write_script_reports(
+            args.output_dir.resolve() / PLAN_FILENAME,
+            args.script,
+            args.output_dir.resolve(),
+        )
     print(
         json.dumps(
             {
