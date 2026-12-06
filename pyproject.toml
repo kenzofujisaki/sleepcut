@@ -42,6 +42,8 @@ audio = [
   "librosa==0.11.0",
   "intervaltree==3.1.0",
   "matplotlib>=3.10.0,<4",
+  # sleepcut levelling (ITU-R BS.1770 loudness)
+  "pyloudnorm==0.1.1",
 ]
 mlx = [
   "numpy==2.4.6",
@@ -59,7 +61,7 @@ crisperwhisper = [
   "crisperwhisper[transformers]==2.0.3",
 ]
 cloud = [
-  "google-genai>=1.64.0,<2",
+  "anthropic>=2,<3",
   "openai>=1.68.0,<3",
   "python-dotenv>=1.1.0,<2",
 ]
@@ -87,6 +89,7 @@ Issues = "https://github.com/vectozavr/voicecut/issues"
 [project.scripts]
 voicecut = "voicecut.full_pipeline:main"
 voicecut-editor = "voicecut.editor.cli:main"
+sleepcut = "sleepcut.cli:main"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
